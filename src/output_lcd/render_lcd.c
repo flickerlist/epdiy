@@ -95,14 +95,14 @@ retrieve_line_isr(RenderContext_t* ctx, uint8_t* buf) {
         return false;
     }
     if (!line_ready_load(ctx, ctx->lines_consumed)) {
-        ctx->error |= EPD_DRAW_EMPTY_LINE_QUEUE;
+        __atomic_fetch_or(&ctx->error, EPD_DRAW_EMPTY_LINE_QUEUE, __ATOMIC_RELEASE);
         memset(buf, 0x00, ctx->display_width / 4);
         return false;
     }
 
     int thread = line_thread_load(ctx, ctx->lines_consumed);
     if (thread >= NUM_RENDER_THREADS) {
-        ctx->error |= EPD_DRAW_EMPTY_LINE_QUEUE;
+        __atomic_fetch_or(&ctx->error, EPD_DRAW_EMPTY_LINE_QUEUE, __ATOMIC_RELEASE);
         memset(buf, 0x00, ctx->display_width / 4);
         return false;
     }
@@ -112,7 +112,7 @@ retrieve_line_isr(RenderContext_t* ctx, uint8_t* buf) {
     BaseType_t awoken = pdFALSE;
 
     if (lq_read(lq, buf) != 0) {
-        ctx->error |= EPD_DRAW_EMPTY_LINE_QUEUE;
+        __atomic_fetch_or(&ctx->error, EPD_DRAW_EMPTY_LINE_QUEUE, __ATOMIC_RELEASE);
         memset(buf, 0x00, ctx->display_width / 4);
     }
 
@@ -127,6 +127,14 @@ retrieve_line_isr(RenderContext_t* ctx, uint8_t* buf) {
 static void IRAM_ATTR handle_lcd_frame_done(RenderContext_t* ctx) {
     epd_lcd_frame_done_cb(NULL, NULL);
     epd_lcd_line_source_cb(NULL, NULL);
+
+    // VSYNC can finish while DMA refill has left real display rows unconsumed.
+    // The consumer is now stopped: release both core-pinned producers from their
+    // full-queue waits before the caller joins them. Ignore alignment-only rows
+    // beyond display_height; the existing draw-error path will retry real loss.
+    if (ctx->lines_consumed < ctx->display_height) {
+        __atomic_fetch_or(&ctx->error, EPD_DRAW_EMPTY_LINE_QUEUE, __ATOMIC_RELEASE);
+    }
 
     BaseType_t task_awoken = pdFALSE;
     xSemaphoreGiveFromISR(ctx->frame_done, &task_awoken);
@@ -286,7 +294,7 @@ lcd_calculate_frame(RenderContext_t* ctx, int thread_id) {
             uint8_t* buf = NULL;
             while (buf == NULL) {
                 // break in case of errors
-                if (ctx->error & EPD_DRAW_EMPTY_LINE_QUEUE) {
+                if (__atomic_load_n(&ctx->error, __ATOMIC_ACQUIRE) & EPD_DRAW_EMPTY_LINE_QUEUE) {
                     printf("on err 1: %d %d\n", ctx->lines_prepared, ctx->lines_consumed);
                     lq_reset(lq);
                     return;
@@ -315,7 +323,7 @@ lcd_calculate_frame(RenderContext_t* ctx, int thread_id) {
         uint8_t* buf = NULL;
         while (buf == NULL) {
             // break in case of errors
-            if (ctx->error & EPD_DRAW_EMPTY_LINE_QUEUE) {
+            if (__atomic_load_n(&ctx->error, __ATOMIC_ACQUIRE) & EPD_DRAW_EMPTY_LINE_QUEUE) {
                 lq_reset(lq);
                 printf("on err 2: %d %d\n", ctx->lines_prepared, ctx->lines_consumed);
                 return;
