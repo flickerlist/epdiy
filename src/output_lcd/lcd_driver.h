@@ -1,11 +1,14 @@
 #pragma once
 
 #include <driver/gpio.h>
+#include <esp_idf_version.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)
 #ifndef __DECLARE_RCC_ATOMIC_ENV
 #define __DECLARE_RCC_ATOMIC_ENV (0)
+#endif
 #endif
 /**
  * LCD bus configuration parameters.
