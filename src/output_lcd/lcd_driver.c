@@ -11,8 +11,13 @@
 #include <assert.h>
 #include <esp_idf_version.h>
 #include <esp_log.h>
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+#include <hal/lcd_periph.h>
+#include <hal/rmt_periph.h>
+#else
 #include <soc/lcd_periph.h>
 #include <soc/rmt_periph.h>
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,7 +26,9 @@
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
 #include <driver/rmt_tx.h>
 #include <driver/rmt_types.h>
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)
 #include <driver/rmt_types_legacy.h>
+#endif
 #include <esp_private/periph_ctrl.h>
 #include <hal/rmt_types.h>
 #include <soc/clk_tree_defs.h>
@@ -50,7 +57,11 @@
 #include <hal/lcd_ll.h>
 #include <hal/rmt_ll.h>
 #include <rom/cache.h>
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+#include <hal/lcd_periph.h>
+#else
 #include <soc/lcd_periph.h>
+#endif
 #include <soc/rmt_struct.h>
 
 #include "hal/gpio_hal.h"
@@ -79,8 +90,21 @@ static inline int max(int x, int y) {
 #define LINE_BATCH 1000
 #define BOUNCE_BUF_LINES 4
 
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+#define RMT_CKV_CHAN 1
+#else
 #define RMT_CKV_CHAN RMT_CHANNEL_1
+#endif
 
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+// IDF 6 removed the legacy type; keep the same 32-bit RMT memory layout.
+typedef struct {
+    struct {
+        volatile rmt_symbol_word_t data32[SOC_RMT_MEM_WORDS_PER_CHANNEL];
+    } chan[RMT_LL_GET(CHANS_PER_INST)];
+} rmt_block_mem_t;
+extern rmt_block_mem_t RMTMEM;
+#else
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
 // The extern line is declared in esp-idf/components/driver/deprecated/rmt_legacy.c. It has access
 // to RMTMEM through the rmt_private.h header which we can't access outside the sdk. Declare our own
@@ -89,6 +113,7 @@ static inline int max(int x, int y) {
 // old rmt_block_mem_t struct. Same data fields, different names
 typedef rmt_mem_t rmt_block_mem_t;
 extern rmt_block_mem_t RMTMEM;
+#endif
 #endif
 
 // spinlock for protecting the critical section at frame start
@@ -177,22 +202,39 @@ static void start_ckv_cycles(int cycles) {
  */
 static void ckv_rmt_build_signal() {
     int low_time = (lcd.line_length_us * 10 - lcd.config.ckv_high_time);
-    volatile rmt_item32_t* rmt_mem_ptr = &(RMTMEM.chan[RMT_CKV_CHAN].data32[0]);
-    rmt_mem_ptr->duration0 = lcd.config.ckv_high_time;
-    rmt_mem_ptr->level0 = 1;
-    rmt_mem_ptr->duration1 = low_time;
-    rmt_mem_ptr->level1 = 0;
-    rmt_mem_ptr[1].val = 0;
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    rmt_symbol_word_t symbol = { .val = 0 };
+#else
+    rmt_item32_t symbol = { .val = 0 };
+#endif
+    // Build locally: IDF 6 symbols use 16-bit bitfields, but RMT RAM needs 32-bit accesses.
+    // Writing volatile bitfields directly generates halfword loads/stores and corrupts CKV.
+    symbol.duration0 = lcd.config.ckv_high_time;
+    symbol.level0 = 1;
+    symbol.duration1 = low_time;
+    symbol.level1 = 0;
+    RMTMEM.chan[RMT_CKV_CHAN].data32[0].val = symbol.val;
+    RMTMEM.chan[RMT_CKV_CHAN].data32[1].val = 0;
 }
 
 /**
  * Configure the RMT peripheral for use as the CKV clock.
  */
 static void init_ckv_rmt() {
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    PERIPH_RCC_ATOMIC() {
+        rmt_ll_reset_register(0);
+        rmt_ll_enable_bus_clock(0, true);
+    }
+    // Preserve both gates set by the removed rmt_ll_enable_periph_clock().
+    RMT.sys_conf.clk_en = 1;
+    RMT.sys_conf.mem_clk_force_on = 1;
+#else
     periph_module_reset(PERIPH_RMT_MODULE);
     periph_module_enable(PERIPH_RMT_MODULE);
 
     rmt_ll_enable_periph_clock(&RMT, true);
+#endif
 
     // Divide 80MHz APB Clock by 8 -> .1us resolution delay
     // idf >= 5.0 calculates the clock divider differently
@@ -206,16 +248,26 @@ static void init_ckv_rmt() {
     rmt_ll_tx_set_channel_clock_div(&RMT, RMT_CKV_CHAN, 8);
     rmt_ll_tx_set_mem_blocks(&RMT, RMT_CKV_CHAN, 2);
     rmt_ll_enable_mem_access_nonfifo(&RMT, true);
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    rmt_ll_tx_fix_idle_level(&RMT, RMT_CKV_CHAN, 0, true);
+#else
     rmt_ll_tx_fix_idle_level(&RMT, RMT_CKV_CHAN, RMT_IDLE_LEVEL_LOW, true);
+#endif
     rmt_ll_tx_enable_carrier_modulation(&RMT, RMT_CKV_CHAN, false);
 
     rmt_ll_tx_enable_loop(&RMT, RMT_CKV_CHAN, true);
 
     gpio_hal_func_sel(&hal, lcd.config.bus.ckv, PIN_FUNC_GPIO);
     gpio_set_direction(lcd.config.bus.ckv, GPIO_MODE_OUTPUT);
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    esp_rom_gpio_connect_out_signal(
+        lcd.config.bus.ckv, soc_rmt_signals[0].channels[RMT_CKV_CHAN].tx_sig, false, 0
+    );
+#else
     esp_rom_gpio_connect_out_signal(
         lcd.config.bus.ckv, rmt_periph_signals.groups[0].channels[RMT_CKV_CHAN].tx_sig, false, 0
     );
+#endif
 
     ckv_rmt_build_signal();
 }
@@ -224,8 +276,17 @@ static void init_ckv_rmt() {
  * Reset the CKV RMT configuration.
  */
 static void deinit_ckv_rmt() {
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    PERIPH_RCC_ATOMIC() {
+        rmt_ll_reset_register(0);
+        rmt_ll_enable_bus_clock(0, false);
+        // The removed periph_module_disable() also held RMT in reset.
+        SYSTEM.perip_rst_en0.rmt_rst = 1;
+    }
+#else
     periph_module_reset(PERIPH_RMT_MODULE);
     periph_module_disable(PERIPH_RMT_MODULE);
+#endif
 
     gpio_reset_pin(lcd.config.bus.ckv);
 }
@@ -299,19 +360,41 @@ static esp_err_t init_dma_trans_link() {
     lcd.dma_nodes[1].next = &lcd.dma_nodes[0];
 
     // alloc DMA channel and connect to LCD peripheral
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    gdma_channel_alloc_config_t dma_chan_config = {
+#if CONFIG_GDMA_ISR_IRAM_SAFE
+        .flags.isr_cache_safe = true,
+#else
+        .flags.isr_cache_safe = false,
+#endif
+    };
+    ESP_RETURN_ON_ERROR(
+        gdma_new_ahb_channel(&dma_chan_config, &lcd.dma_chan, NULL), TAG, "alloc DMA channel failed"
+    );
+#else
     gdma_channel_alloc_config_t dma_chan_config = {
         .direction = GDMA_CHANNEL_DIRECTION_TX,
     };
     ESP_RETURN_ON_ERROR(
         gdma_new_channel(&dma_chan_config, &lcd.dma_chan), TAG, "alloc DMA channel failed"
     );
+#endif
     gdma_trigger_t trigger = GDMA_MAKE_TRIGGER(GDMA_TRIG_PERIPH_LCD, 0);
     ESP_RETURN_ON_ERROR(gdma_connect(lcd.dma_chan, trigger), TAG, "dma connect error");
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    // The legacy API used psram_trans_align for the burst size; DMA reads internal buffers.
+    gdma_transfer_config_t ability = {
+        .max_data_burst_size = 64,
+        .access_ext_mem = false,
+    };
+    ESP_RETURN_ON_ERROR(gdma_config_transfer(lcd.dma_chan, &ability), TAG, "dma setup error");
+#else
     gdma_transfer_ability_t ability = {
         .psram_trans_align = 64,
         .sram_trans_align = 4,
     };
     ESP_RETURN_ON_ERROR(gdma_set_transfer_ability(lcd.dma_chan, &ability), TAG, "dma setup error");
+#endif
 
     gdma_tx_event_callbacks_t cbs = {
         .on_trans_eof = lcd_rgb_panel_eof_handler,
@@ -346,9 +429,15 @@ static esp_err_t init_bus_gpio() {
     for (size_t i = (16 - lcd.config.bus_width); i < 16; i++) {
         gpio_hal_func_sel(&hal, DATA_LINES[i], PIN_FUNC_GPIO);
         gpio_set_direction(DATA_LINES[i], GPIO_MODE_OUTPUT);
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+        esp_rom_gpio_connect_out_signal(
+            DATA_LINES[i], soc_lcd_rgb_signals[0].data_sigs[i], false, false
+        );
+#else
         esp_rom_gpio_connect_out_signal(
             DATA_LINES[i], LCD_PERIPH_SIGNALS.panels[0].data_sigs[i], false, false
         );
+#endif
     }
     gpio_hal_func_sel(&hal, lcd.config.bus.leh, PIN_FUNC_GPIO);
     gpio_set_direction(lcd.config.bus.leh, GPIO_MODE_OUTPUT);
@@ -357,6 +446,17 @@ static esp_err_t init_bus_gpio() {
     gpio_hal_func_sel(&hal, lcd.config.bus.start_pulse, PIN_FUNC_GPIO);
     gpio_set_direction(lcd.config.bus.start_pulse, GPIO_MODE_OUTPUT);
 
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    esp_rom_gpio_connect_out_signal(
+        lcd.config.bus.leh, soc_lcd_rgb_signals[0].hsync_sig, false, false
+    );
+    esp_rom_gpio_connect_out_signal(
+        lcd.config.bus.clock, soc_lcd_rgb_signals[0].pclk_sig, false, false
+    );
+    esp_rom_gpio_connect_out_signal(
+        lcd.config.bus.start_pulse, soc_lcd_rgb_signals[0].de_sig, false, false
+    );
+#else
     esp_rom_gpio_connect_out_signal(
         lcd.config.bus.leh, LCD_PERIPH_SIGNALS.panels[0].hsync_sig, false, false
     );
@@ -366,6 +466,7 @@ static esp_err_t init_bus_gpio() {
     esp_rom_gpio_connect_out_signal(
         lcd.config.bus.start_pulse, LCD_PERIPH_SIGNALS.panels[0].de_sig, false, false
     );
+#endif
 
     gpio_config_t vsync_gpio_conf = {
         .mode = GPIO_MODE_OUTPUT,
@@ -507,7 +608,11 @@ static esp_err_t init_lcd_peripheral() {
     int flags = ESP_INTR_FLAG_IRAM | ESP_INTR_FLAG_INTRDISABLED | ESP_INTR_FLAG_SHARED
                 | ESP_INTR_FLAG_LOWMED;
 
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    int source = soc_lcd_rgb_signals[0].irq_id;
+#else
     int source = LCD_PERIPH_SIGNALS.panels[0].irq_id;
+#endif
     uint32_t status = (uint32_t)lcd_ll_get_interrupt_status_reg(lcd.hal.dev);
     ret = esp_intr_alloc_intrstatus(
         source, flags, status, LCD_LL_EVENT_VSYNC_END, lcd_isr_vsync, NULL, &lcd.vsync_intr
@@ -551,8 +656,15 @@ static esp_err_t init_lcd_peripheral() {
     // send next frame automatically in stream mode
     lcd_ll_enable_auto_next_frame(lcd.hal.dev, false);
 
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    PERIPH_RCC_ATOMIC() {
+        lcd_ll_enable_interrupt(lcd.hal.dev, LCD_LL_EVENT_VSYNC_END, true);
+        lcd_ll_enable_interrupt(lcd.hal.dev, LCD_LL_EVENT_TRANS_DONE, true);
+    }
+#else
     lcd_ll_enable_interrupt(lcd.hal.dev, LCD_LL_EVENT_VSYNC_END, true);
     lcd_ll_enable_interrupt(lcd.hal.dev, LCD_LL_EVENT_TRANS_DONE, true);
+#endif
 
     // enable intr
     esp_intr_enable(lcd.vsync_intr);
